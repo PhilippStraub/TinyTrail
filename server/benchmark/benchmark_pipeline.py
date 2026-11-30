@@ -13,6 +13,14 @@ For each experiment this pipeline:
   7. Waits for the merged_analysis CSV to arrive in the log ZIP
   8. Computes energy/power metrics and saves CSV + metadata to benchmark/results/
 
+Unattended operation (see the "recovery" block in benchmark_config.json and
+device_recovery.py): before every deploy the device is health-checked via the
+receiver's time.sync subject; on a failed check or a result timeout the Pi is
+power-cycled through the DSP-3005 and the same run is retried. All console
+output plus a structured events.jsonl go to results/_logs/<timestamp>/.
+Every abort maps to an exit code (benchmark_errors.py) which run_benchmark.py
+uses to decide whether a restart can help.
+
 Prerequisites:
   - Backbone model already trained (model_object.tflite + labels_object.txt present)
   - NATS server running and reachable from both this machine and the Pi
@@ -24,6 +32,7 @@ Usage:
   python benchmark_pipeline.py --config my_cfg.json
   python benchmark_pipeline.py --dry-run              # print experiments, no execution
   python benchmark_pipeline.py --rebuild-summary      # rebuild summaries from finished runs
+  python run_benchmark.py                             # same sweep under the restart wrapper
 """
 
 import argparse
@@ -42,6 +51,19 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from benchmark_errors import (
+    EXIT_CODE_NAMES,
+    EXIT_INTERRUPTED,
+    EXIT_OK,
+    BenchmarkError,
+    ConfigError,
+    DeviceUnrecoverableError,
+    InfrastructureError,
+    PowerLoggingError,
+)
+from device_recovery import DeviceRecovery, RecoveryConfig
+from run_logging import EventLog, default_log_dir, setup_run_logging
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Project paths  (all relative to this file: server/benchmark/)
@@ -87,13 +109,32 @@ def run_subprocess(
     # Force UTF-8 in children so unicode prints (e.g. "→", "…") don't crash on a
     # Windows cp1252 console — these scripts are shared and pepper logs with them.
     child_env = {**(env or os.environ), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
-    result = subprocess.run(
-        [str(c) for c in cmd],
+    returncode = _run_streamed([str(c) for c in cmd], cwd=cwd, env=child_env)
+    if returncode != 0:
+        raise RuntimeError(f"Subprocess failed (exit {returncode}): {tag}")
+
+
+def _run_streamed(cmd: List[str], cwd: Optional[Path] = None,
+                  env: Optional[Dict[str, str]] = None) -> int:
+    """Run a child process and re-print its output line by line through
+    sys.stdout, so it also lands in the run log (a child writing straight to
+    the inherited console handle would bypass run_logging's tee)."""
+    proc = subprocess.Popen(
+        cmd,
         cwd=str(cwd) if cwd else None,
-        env=child_env,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
     )
-    if result.returncode != 0:
-        raise RuntimeError(f"Subprocess failed (exit {result.returncode}): {tag}")
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+    proc.stdout.close()
+    return proc.wait()
 
 
 def ensure_dir(path: Path) -> Path:
@@ -860,6 +901,8 @@ def run_baseline_block(
     power_cfg: Dict,
     block_index: int,
     n: int = 3,
+    recovery: Optional[DeviceRecovery] = None,
+    events: Optional[EventLog] = None,
 ) -> Dict:
     """Deploy `n` warm-idle baseline runs bracketing a samples_per_class cell.
 
@@ -885,11 +928,15 @@ def run_baseline_block(
         prepare_deployment(ctx, False, None, spc, run_id, seed=seed,
                            test_images_per_class=test_per_class,
                            pca_label="nopca", baseline_mode=True)
-        started_at = time.time()
-        result_csv, clock_offset = collect_result(nats_url, device_id, ctx.name, run_id,
-                                    result_timeout, baseline_dir, power_cfg)
+        events = events or EventLog()
+        recovery = recovery or DeviceRecovery(RecoveryConfig(), nats_url, device_id, events)
+        result_csv, clock_offset, attempts = collect_with_recovery(
+            recovery, events, nats_url, device_id, ctx.name, run_id,
+            result_timeout, baseline_dir, power_cfg,
+        )
+        started_at = datetime.fromisoformat(attempts[-1]["started_at"]).timestamp()
         entry: Dict = {"run_id": run_id, "status": "OK" if result_csv else "TIMEOUT",
-                       "clock_offset": clock_offset}
+                       "clock_offset": clock_offset, "attempts": attempts}
         if result_csv and power_cfg.get("enabled"):
             n_images = _count_inferences(result_csv)
             entry["power"] = compute_power_metrics(
@@ -909,6 +956,7 @@ def run_baseline_block(
                     "started_at":          datetime.fromtimestamp(started_at).isoformat(),
                     "result_received_at": datetime.now().isoformat(),
                     "clock_offset":        clock_offset,
+                    "attempts":            attempts,
                 }, f, indent=2)
         runs.append(entry)
         print(f"[BASELINE:{ctx.name}] block {block_index} {k}/{n} -> {entry['status']}")
@@ -1012,7 +1060,15 @@ async def _subscribe_deploy_collect(
     from nats.js.api import ConsumerConfig, AckPolicy, DeliverPolicy, StreamConfig
 
     nc = NATS()
-    await nc.connect(nats_url)
+    try:
+        # Bounded initial connect (nats-py retries the first connect on its own;
+        # see device_recovery._receiver_responds_async).
+        await asyncio.wait_for(
+            nc.connect(nats_url, connect_timeout=10, max_reconnect_attempts=5),
+            timeout=90,
+        )
+    except Exception as e:
+        raise InfrastructureError(f"NATS broker at {nats_url} unreachable: {e!r}") from e
 
     clock_offset = await _measure_clock_offset(nc, device_id)
 
@@ -1152,7 +1208,13 @@ async def _subscribe_deploy_collect(
         except Exception as e:
             msg = f"[POWER] Could not start power logger: {e}"
             if power_cfg.get("required", False):
-                raise RuntimeError(msg) from e
+                try:
+                    await sub.unsubscribe()
+                    await js.delete_consumer("ANALYSIS", consumer_name)
+                except Exception:
+                    pass
+                await nc.drain()
+                raise PowerLoggingError(msg) from e
             print(f"{msg} — continuing without power.")
             power_logger = None
 
@@ -1160,32 +1222,38 @@ async def _subscribe_deploy_collect(
     # so the asyncio event loop continues processing incoming NATS messages
     deploy_env = {**os.environ, "NATS_URL": nats_url}
     loop = asyncio.get_event_loop()
-    await loop.run_in_executor(
+    deploy_rc = await loop.run_in_executor(
         None,
-        lambda: subprocess.run(
+        lambda: _run_streamed(
             [str(sys.executable), str(PACKAGER_MAIN), scenario_name],
             env=deploy_env,
-            check=True,
         ),
     )
-    print(f"[RESULT] Deployed. Waiting for result (timeout={timeout_seconds}s) ...")
+    failure: Optional[BenchmarkError] = None
+    if deploy_rc != 0:
+        failure = InfrastructureError(
+            f"Deployment packager failed (exit {deploy_rc}) for {scenario_name}/{experiment_id}"
+        )
+    else:
+        print(f"[RESULT] Deployed. Waiting for result (timeout={timeout_seconds}s) ...")
+        try:
+            await asyncio.wait_for(done_event.wait(), timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            print(f"[RESULT] Timeout — no result received for {experiment_id}")
 
-    try:
-        await asyncio.wait_for(done_event.wait(), timeout=timeout_seconds)
-    except asyncio.TimeoutError:
-        print(f"[RESULT] Timeout — no result received for {experiment_id}")
-
-    # Stop power logging
+    # Stop power logging (always, so the serial port is free for a recovery power-cycle)
     if power_logger is not None:
         power_logger.stop()
         msg = f"[POWER] Stopped — {power_logger.n_rows} samples."
         if power_logger.error:
             msg += f"  (error: {power_logger.error})"
         print(msg)
-        if power_logger.error and power_cfg.get("required", False):
-            raise RuntimeError(f"Power logging failed during {experiment_id}: {power_logger.error}")
+        if failure is None and power_logger.error and power_cfg.get("required", False):
+            failure = PowerLoggingError(
+                f"Power logging failed during {experiment_id}: {power_logger.error}"
+            )
 
-    # Clean up consumer
+    # Clean up consumer (also on failure, so no durable bench-* consumers pile up)
     try:
         await sub.unsubscribe()
     except Exception:
@@ -1196,6 +1264,8 @@ async def _subscribe_deploy_collect(
         pass
     await nc.drain()
 
+    if failure is not None:
+        raise failure
     return received_csv, clock_offset
 
 
@@ -1212,6 +1282,88 @@ def collect_result(
     return asyncio.run(_subscribe_deploy_collect(
         nats_url, device_id, scenario_name, experiment_id, timeout_seconds, results_dir, power_cfg,
     ))
+
+
+# Slack for comparing the Pi's first inference timestamp against the PC-side
+# deploy start (clock-offset uncertainty + log granularity).
+STALE_RESULT_TOLERANCE_S = 5.0
+
+
+def _result_predates_deploy(exp_dir: Path, clock_offset: Dict, started_at: float) -> bool:
+    """True if the received run demonstrably started before this deploy.
+
+    After a power-cycle, deployment-receiver.py re-starts the last deployment
+    it has on disk. If that stale run finishes after our retry subscribed, its
+    ZIP carries the same experiment id and would otherwise be accepted — with
+    a power trace that does not cover its inference window. offset_s is
+    Pi clock - PC clock (see _measure_clock_offset).
+    """
+    window = _inference_window(exp_dir)
+    offset = (clock_offset or {}).get("offset_s")
+    if window is None or offset is None:
+        return False
+    first_inference_pc = window[0] - offset
+    return first_inference_pc < started_at - STALE_RESULT_TOLERANCE_S
+
+
+def collect_with_recovery(
+    recovery: DeviceRecovery,
+    events: EventLog,
+    nats_url: str,
+    device_id: str,
+    scenario_name: str,
+    run_id: str,
+    timeout_seconds: int,
+    results_dir: Path,
+    power_cfg: Optional[Dict] = None,
+) -> Tuple[Optional[Path], Dict, List[Dict]]:
+    """collect_result() plus health gate, timeout recovery and retries.
+
+    Returns (result_csv, clock_offset, attempts). result_csv is None only if
+    every attempt timed out (or returned a stale result). With recovery
+    disabled this is exactly one collect_result() call.
+    """
+    max_attempts = 1 + (max(0, recovery.cfg.max_retries_per_run) if recovery.enabled else 0)
+    attempts: List[Dict] = []
+    clock_offset: Dict = {}
+    recovered_before = False
+
+    for attempt in range(1, max_attempts + 1):
+        if recovery.enabled and recovery.cfg.pre_deploy_check:
+            recovered_before = recovery.ensure_healthy(run_id) or recovered_before
+
+        started_at = time.time()
+        result_csv, clock_offset = collect_result(
+            nats_url, device_id, scenario_name, run_id, timeout_seconds, results_dir, power_cfg,
+        )
+        status = "OK" if result_csv else "TIMEOUT"
+        if result_csv and _result_predates_deploy(result_csv.parent, clock_offset, started_at):
+            status = "STALE"
+        attempts.append({
+            "attempt": attempt,
+            "status": status,
+            "started_at": datetime.fromtimestamp(started_at).isoformat(),
+            "duration_s": round(time.time() - started_at, 1),
+            "recovered_before": recovered_before,
+        })
+        if status == "OK":
+            if attempt > 1 or recovered_before:
+                events.emit("run_ok_after_recovery", run=run_id, attempt=attempt)
+            return result_csv, clock_offset, attempts
+
+        events.emit("result_stale" if status == "STALE" else "result_timeout",
+                    run=run_id, scenario=scenario_name, attempt=attempt,
+                    max_attempts=max_attempts, timeout_s=timeout_seconds)
+        if status == "STALE":
+            # Drop the stale files so _is_completed_experiment() never counts them.
+            _safe_rmtree(result_csv.parent)
+        if attempt < max_attempts and status == "TIMEOUT":
+            recovery.recover(reason="result_timeout", run_id=run_id)
+            recovered_before = True
+        # STALE: the device is evidently alive (it just delivered a finished
+        # run), so the next attempt simply redeploys without a power-cycle.
+
+    return None, clock_offset, attempts
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1609,7 +1761,11 @@ def _run_scenario(
     power_cfg: Dict,
     dry_run: bool,
     clean: bool,
+    recovery: Optional[DeviceRecovery] = None,
+    events: Optional[EventLog] = None,
 ) -> List[Dict]:
+    events = events or EventLog()
+    recovery = recovery or DeviceRecovery(RecoveryConfig(), nats_url, device_id, events)
     total = len(experiments)
     test_per_class = scenario_cfg.get("test_images_per_class", 0)
     abort_on_timeout = scenario_cfg.get("abort_on_timeout", True)
@@ -1670,7 +1826,8 @@ def _run_scenario(
             print(f"[BASELINE:{ctx.name}] block {idx} already recorded, skipping.")
             return
         run_baseline_block(ctx, scenario_cfg, scenario_results, device_id, nats_url,
-                           result_timeout, power_cfg, idx, n=3)
+                           result_timeout, power_cfg, idx, n=3,
+                           recovery=recovery, events=events)
 
     baseline_block_index = 0
     prev_cell: Optional[Tuple[str, int]] = None
@@ -1732,9 +1889,11 @@ def _run_scenario(
                            test_images_per_class=test_per_class,
                            pca_label=pca_label)
 
-        started_at = time.time()
-        result_csv, clock_offset = collect_result(nats_url, device_id, ctx.name, experiment_id,
-                                    result_timeout, scenario_results, power_cfg)
+        result_csv, clock_offset, attempts = collect_with_recovery(
+            recovery, events, nats_url, device_id, ctx.name, experiment_id,
+            result_timeout, scenario_results, power_cfg,
+        )
+        started_at = datetime.fromisoformat(attempts[-1]["started_at"]).timestamp()
 
         pca_explained_variance = None
         if pca_enabled and fp_path and fp_path.exists():
@@ -1774,6 +1933,8 @@ def _run_scenario(
                     "pca_explained_variance_%": pca_explained_variance,
                     "power":                    power_metrics,
                     "clock_offset":             clock_offset,
+                    "attempts":                 attempts,
+                    "recovered":                len(attempts) > 1 or attempts[0]["recovered_before"],
                 }, f, indent=2)
             print(f"[{idx}/{total}]  Saved to {result_csv.parent.relative_to(PROJECT_ROOT)}")
             status = "OK"
@@ -1784,6 +1945,7 @@ def _run_scenario(
             "classifier_type": classifier,
             "experiment_id": experiment_id,
             "status": status,
+            "attempts": len(attempts),
         })
         print(f"[{idx}/{total}]  {ctx.name}/{experiment_id}  ->  {status}")
 
@@ -1800,11 +1962,14 @@ def _run_scenario(
             },
         )
 
-        if status == "TIMEOUT" and abort_on_timeout:
-            raise RuntimeError(
-                f"Aborting after timeout in {ctx.name}/{experiment_id}. "
-                "No result ZIP was received from the Pi."
-            )
+        if status == "TIMEOUT":
+            events.emit("run_failed", run=experiment_id, scenario=ctx.name,
+                        attempts=len(attempts), abort=abort_on_timeout)
+            if abort_on_timeout:
+                raise DeviceUnrecoverableError(
+                    f"Aborting after {len(attempts)} timed-out attempt(s) in "
+                    f"{ctx.name}/{experiment_id}. No result ZIP was received from the Pi."
+                )
 
     _maybe_run_baseline(baseline_block_index)  # bracket the last cell too
 
@@ -1822,13 +1987,33 @@ def _run_scenario(
     return summary
 
 
-def run_pipeline(cfg: Dict, results_dir: Path, dry_run: bool = False, clean: bool = False) -> None:
+def _load_sweep(cfg: Dict) -> List[Tuple[ScenarioContext, Dict, List[Dict], Dict]]:
+    """Resolve all scenarios up front; any problem here is a config error."""
+    try:
+        if "device_id" not in cfg:
+            raise ConfigError("benchmark config is missing 'device_id'")
+        return _scenario_runs(cfg)
+    except ConfigError:
+        raise
+    except (FileNotFoundError, ValueError, KeyError, TypeError) as e:
+        raise ConfigError(f"{type(e).__name__}: {e}") from e
+
+
+def run_pipeline(
+    cfg: Dict,
+    results_dir: Path,
+    dry_run: bool = False,
+    clean: bool = False,
+    events: Optional[EventLog] = None,
+) -> None:
+    events = events or EventLog()
+    runs = _load_sweep(cfg)
     device_id      = cfg["device_id"]
     nats_url       = cfg.get("nats_url", "nats://localhost:4222")
     result_timeout = cfg.get("result_timeout_seconds", 1800)
     power_cfg      = cfg.get("power", {})
+    recovery = DeviceRecovery(RecoveryConfig.from_benchmark_config(cfg), nats_url, device_id, events)
 
-    runs = _scenario_runs(cfg)
     total = sum(len(experiments) for _, _, experiments, _ in runs)
 
     print(f"\n{'='*60}")
@@ -1838,7 +2023,18 @@ def run_pipeline(cfg: Dict, results_dir: Path, dry_run: bool = False, clean: boo
     print(f"Results: {results_dir}")
     if power_cfg.get("enabled"):
         print(f"Power  : {power_cfg.get('port', 'COM3')} @ {power_cfg.get('rate', 8.0)} Hz")
+    rc = recovery.cfg
+    if rc.enabled:
+        print(f"Recovery: health check={rc.pre_deploy_check}, power-cycle={rc.power_cycle} "
+              f"({rc.power_port}), retries/run={rc.max_retries_per_run}, "
+              f"budget={rc.max_total_recoveries}")
+    else:
+        print("Recovery: disabled")
     print(f"{'='*60}")
+
+    if not dry_run:
+        events.emit("sweep_start", scenarios=[ctx.name for ctx, _, _, _ in runs],
+                    experiments=total, device_id=device_id, recovery=rc.enabled)
 
     if clean and not dry_run:
         clean_experiment_results(results_dir)
@@ -1857,6 +2053,8 @@ def run_pipeline(cfg: Dict, results_dir: Path, dry_run: bool = False, clean: boo
             power_cfg=power_cfg,
             dry_run=dry_run,
             clean=clean,
+            recovery=recovery,
+            events=events,
         )
         all_summary.extend(summary)
 
@@ -1875,6 +2073,8 @@ def run_pipeline(cfg: Dict, results_dir: Path, dry_run: bool = False, clean: boo
     )
 
     ok_count = sum(1 for s in all_summary if s["status"] == "OK")
+    events.emit("sweep_complete", ok=ok_count, total=total,
+                recoveries=recovery.total_recoveries)
     print(f"\n{'='*60}")
     print(f"Pipeline complete: {ok_count}/{total} experiments succeeded.")
     print(f"Results  : {results_dir}")
@@ -1897,24 +2097,80 @@ def main() -> None:
                         help="Rebuild benchmark_summary.json from complete exp_* folders and exit.")
     parser.add_argument("--rerun-completed", action="store_true",
                         help="Deploy runs again even if metadata + merged_analysis already exist.")
+    parser.add_argument("--log-dir", type=Path, default=None,
+                        help="Folder for pipeline.log + events.jsonl "
+                             "(default: <results-dir>/_logs/<timestamp>/). "
+                             "run_benchmark.py passes one folder per session.")
     args = parser.parse_args()
     args.results_dir = args.results_dir.resolve()
+    _install_stop_signal_handlers()
+    sys.exit(_main_guarded(args))
 
-    if not args.config.exists():
-        print(f"[ERROR] Config not found: {args.config}")
-        sys.exit(1)
 
-    cfg = load_benchmark_config(args.config)
+def _install_stop_signal_handlers() -> None:
+    """Turn the wrapper's soft stop (CTRL_BREAK on Windows, SIGTERM elsewhere)
+    into KeyboardInterrupt, so finally-blocks run and the PowerLogger closes the
+    serial port instead of the process being killed mid-write."""
+    import signal
 
-    if args.rerun_completed:
-        cfg["skip_completed"] = False
+    def _raise_interrupt(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")
 
-    ensure_dir(args.results_dir)
-    if args.rebuild_summary:
-        rebuild_existing_summaries(cfg, args.results_dir)
-        return
+    for name in ("SIGBREAK", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _raise_interrupt)
+            except (ValueError, OSError):
+                pass
 
-    run_pipeline(cfg, args.results_dir, dry_run=args.dry_run, clean=args.clean_results)
+
+def _main_guarded(args: argparse.Namespace) -> int:
+    """Run the requested action and map every outcome to an exit code."""
+    events = EventLog()
+    try:
+        if not args.config.exists():
+            raise ConfigError(f"Config not found: {args.config}")
+        try:
+            cfg = load_benchmark_config(args.config)
+        except (ValueError, OSError) as e:
+            raise ConfigError(f"Could not parse {args.config}: {e}") from e
+
+        if args.rerun_completed:
+            cfg["skip_completed"] = False
+
+        ensure_dir(args.results_dir)
+        if args.rebuild_summary:
+            rebuild_existing_summaries(cfg, args.results_dir)
+            return EXIT_OK
+
+        if not args.dry_run:
+            log_dir = (args.log_dir or default_log_dir(args.results_dir)).resolve()
+            events = setup_run_logging(log_dir)
+            print(f"[LOG] {log_dir / 'pipeline.log'}  |  {log_dir / 'events.jsonl'}")
+
+        run_pipeline(cfg, args.results_dir, dry_run=args.dry_run,
+                     clean=args.clean_results, events=events)
+        return EXIT_OK
+    except KeyboardInterrupt:
+        events.emit("aborted", exit_code=EXIT_INTERRUPTED, reason="KeyboardInterrupt")
+        return EXIT_INTERRUPTED
+    except Exception as e:
+        if isinstance(e, BenchmarkError):
+            code = e.exit_code
+        elif isinstance(e, FileNotFoundError):
+            # Missing artifact mid-sweep: a restart cannot fix it either.
+            code = ConfigError.exit_code
+        else:
+            code = BenchmarkError.exit_code
+        if code == BenchmarkError.exit_code or not isinstance(e, BenchmarkError):
+            import traceback
+            traceback.print_exc()
+        events.emit("aborted", exit_code=code, reason=EXIT_CODE_NAMES.get(code, str(code)),
+                    error=f"{type(e).__name__}: {e}")
+        print(f"[ERROR] {type(e).__name__}: {e}")
+        print(f"[EXIT] {code} ({EXIT_CODE_NAMES.get(code, '?')})")
+        return code
 
 
 if __name__ == "__main__":

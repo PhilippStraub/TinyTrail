@@ -1,0 +1,21 @@
+# Host-side requirements for the benchmark pipeline (Windows/Linux PC, Python 3.11).
+# Install into its own venv, separate from the analysis environment:
+#   py -3.11 -m venv server\benchmark\.venv
+#   server\benchmark\.venv\Scripts\python.exe -m pip install -r server\benchmark\requirements.txt
+#
+# Pins follow the Retrainer devcontainer (on-device-drift-detection-main/.devcontainer),
+# which produced the deployed models and feature processors.
+
+# NATS deploy/collect + Deployment-Packager
+nats-py>=2.11,<3
+aiofiles>=24.1,<25
+
+# DSP-3005 power logging / power-cycle recovery
+pyserial>=3.5
+
+# create_initial_state.py / make_feature_processor.py (TF 2.15 needs numpy < 2)
+numpy>=1.23.5,<2
+tensorflow==2.15.0
+scikit-learn==1.4.2
+opencv-python-headless==4.9.0.80
+Pillow==10.3.0

@@ -1,5 +1,4 @@
 import os
-import requests
 import zipfile
 import io
 import json
@@ -27,7 +26,6 @@ logging.basicConfig(
 )
 
 # Nats Config
-SERVER_URL = "http://your-server/register"
 BASE_DIR = Path.home() / "tinysphere-deployment-pipeline"
 DEPLOYMENTS_DIR = BASE_DIR / "deployments"
 CONFIG_DIR = BASE_DIR / "config"

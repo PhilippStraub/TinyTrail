@@ -1,0 +1,52 @@
+{
+  // Small, fast config for testing unattended operation / recovery on a real Pi.
+  // Run with a separate results dir so real sweep results stay untouched:
+  //   .venv\Scripts\python.exe run_benchmark.py --config benchmark_config.pi_test.json --results-dir results_pitest
+  "device_id": "my_device_01",
+  "nats_url": "nats://localhost:4222",
+
+  "experiment_names": [
+    "scenario_mnist_nearest_centroid"
+  ],
+
+  "result_timeout_seconds": 300,
+  "abort_on_timeout": true,
+  "skip_completed": true,
+
+  "pca_configs": [
+    { "enabled": false }
+  ],
+  "samples_per_class": [2],
+  "seeds": [42, 123],
+  "test_images_per_class": 5,
+
+  "test_data_dirs": {
+    "mnist": "server/Retrainer/on-device-drift-detection-main/examples/dataset_mnist/test"
+  },
+
+  "power": {
+    "enabled": true,
+    "required": true,
+    "port": "COM3",
+    "rate": 8.0
+  },
+
+  "recovery": {
+    "enabled": true,
+    "device_host": "hans.local",
+    "power_cycle": true,
+    "pre_deploy_check": true,
+    "max_retries_per_run": 2,
+    "max_consecutive_failed_recoveries": 2,
+    "max_total_recoveries": 5,
+    "power_off_wait_s": 10,
+    "boot_timeout_s": 180,
+    "settle_s": 120       // post-boot timers (apt, man-db, logrotate) inflate power right after a power-cycle
+  },
+
+  "wrapper": {
+    "max_restarts": 2,
+    "restart_delay_s": 10,
+    "stall_timeout_s": null
+  }
+}

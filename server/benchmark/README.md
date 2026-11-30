@@ -566,7 +566,7 @@ classifier.
 From `server/benchmark/`:
 
 ```powershell
-$py = "C:\Users\jonas\DBE\KNN Sampling\tinymlops-framework\.venv311\Scripts\python.exe"
+$py = "..\..\.venv311\Scripts\python.exe"   # project venv; needs nats-py, pyserial, numpy, tensorflow
 ```
 
 Dry run:
@@ -575,11 +575,81 @@ Dry run:
 & $py benchmark_pipeline.py --dry-run
 ```
 
-Run all configured scenarios:
+Run all configured scenarios (attended, single process):
 
 ```powershell
 & $py benchmark_pipeline.py
 ```
+
+Run unattended (multi-day sweeps, recommended):
+
+```powershell
+& $py run_benchmark.py
+```
+
+### Unattended Operation: Recovery, Restarts, Logs
+
+Two layers keep a sweep running without supervision:
+
+| Layer | Where | Handles |
+|---|---|---|
+| In-process recovery | `benchmark_pipeline.py` + `device_recovery.py` | Pi unreachable, receiver not responding, result timeout |
+| Restart wrapper | `run_benchmark.py` | Unexpected pipeline crash (exit 1), hung pipeline (no output for `stall_timeout_s`) |
+
+**In-process recovery** (config block `"recovery"`):
+
+1. Before every deploy (experiments *and* baseline runs) the pipeline sends a NATS
+   request to `time.sync.<device_id>`. A reply proves the Pi is up and
+   `deployment-receiver.py` is connected. If `device_host` is set, a failed check
+   additionally pings the host so the log tells "Pi down" from "receiver down".
+2. A failed check or a result timeout triggers a recovery: `OUTP OFF` on the DSP-3005
+   (`power.port`), wait `power_off_wait_s`, `OUTP ON`, poll the health check for up to
+   `boot_timeout_s`, wait `settle_s` (default 120 s: right after boot, apt/man-db/logrotate timers raised idle power from 0.66 W to 0.91 W in the first run). The run is then retried (up to
+   `max_retries_per_run`). The serial port is free at that point because the
+   per-run power logger is already stopped, so there is no port conflict.
+3. A result whose first inference started before the current deploy (the receiver
+   re-runs its last deployment after a reboot) is rejected as `STALE` and the run is
+   redeployed without another power-cycle.
+4. Budgets stop the sweep instead of looping forever:
+   `max_consecutive_failed_recoveries` per incident, `max_total_recoveries` per sweep.
+5. A broker that cannot be reached is reported as an infrastructure error. Power-cycling
+   the Pi cannot fix it.
+
+Each run's `experiment_metadata.json` records `attempts` (status, start time, duration,
+whether a recovery preceded it) and `recovered`, so the analysis can flag runs that
+needed a power-cycle. With `"recovery": {"enabled": false}` the pipeline behaves like
+before: one attempt per run, `abort_on_timeout` decides whether a timeout stops the sweep.
+
+**Exit codes** (`benchmark_errors.py`). `run_benchmark.py` restarts only after `1`
+or after a stall:
+
+| Code | Meaning | Wrapper |
+|---|---|---|
+| 0 | Sweep complete | stop |
+| 1 | Unexpected crash | restart (`max_restarts`, `restart_delay_s`) |
+| 2 | Config error / missing file | stop |
+| 3 | Device unrecoverable (recovery budget exhausted, or timeout with `abort_on_timeout`) | stop |
+| 4 | Required power logging failed | stop |
+| 5 | NATS broker / packager failure | stop |
+| 130 | Ctrl+C | stop |
+
+**Logs**: one folder per session, `results/_logs/<YYYYmmdd_HHMMSS>/` (gitignored):
+
+| File | Content |
+|---|---|
+| `pipeline.log` | Complete pipeline output incl. subprocesses, every line timestamped; appended across wrapper restarts |
+| `events.jsonl` | One JSON object per event: `sweep_start`, `health_check_failed`, `result_timeout`, `result_stale`, `recovery_start`, `power_off`, `power_on`, `recovery_ok`, `recovery_failed`, `run_ok_after_recovery`, `run_failed`, `aborted`, `sweep_complete` |
+| `supervisor.log` | Wrapper decisions plus the last 200 output lines of every failed pipeline run |
+
+Count power-cycles of a session:
+
+```powershell
+Select-String -Path results\_logs\*\events.jsonl -Pattern '"recovery_start"' | Measure-Object
+```
+
+Requirements for unattended runs: the receiver runs as a `systemd` service with
+`Restart=always` (see below), so it comes back on its own after a power-cycle, and the
+DSP-3005 is not opened by another program (e.g. "Power Supply PC Monitor").
 
 Large Imagenette deployments can exceed the NATS `max_payload` limit if sent as
 one ZIP. The packager now automatically sends ZIPs larger than the single-message
@@ -734,8 +804,12 @@ To benchmark KNN, Nearest Centroid, and KMeans sequentially:
 ## Files In `server/benchmark`
 
 ```text
-benchmark_pipeline.py     multi-scenario runner
-benchmark_config.json     scenario list, sweep dimensions, power config
+benchmark_pipeline.py     multi-scenario runner (with in-process recovery)
+run_benchmark.py          restart wrapper for unattended sweeps
+device_recovery.py        health check + DSP-3005 power-cycle recovery
+run_logging.py            pipeline.log tee + events.jsonl
+benchmark_errors.py       exception types and exit codes
+benchmark_config.json     scenario list, sweep dimensions, power/recovery/wrapper config
 config_template.json      legacy fallback config
 config_templates/         optional per-scenario benchmark-only configs
 dsp3005_reader.py         Voltcraft DSP-3005 reader

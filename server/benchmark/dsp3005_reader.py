@@ -99,6 +99,29 @@ def read_context(ser: serial.Serial) -> dict:
     return {"device": query(ser, "*IDN?")}
 
 
+def set_output(port: str, on: bool, baud: int = BAUD, verify: bool = True) -> str:
+    """Switch the supply output ON/OFF (SCPI 'OUTP ON|OFF') and return the
+    read-back OUTP? state.
+
+    Opens and closes the port itself, so it must only be called while no
+    PowerLogger holds the same port (the benchmark pipeline only calls it
+    between experiments, after the per-run logger was stopped). Raises
+    RuntimeError if verify=True and the read-back state does not match.
+    """
+    cmd = "OUTP ON" if on else "OUTP OFF"
+    with serial.Serial(port, baud, timeout=TIMEOUT) as ser:
+        time.sleep(0.1)
+        ser.reset_input_buffer()
+        ser.write((cmd + "\r").encode("ascii"))
+        time.sleep(0.3)
+        state = query(ser, "OUTP?") if verify else ""
+    if verify:
+        expected = ("ON", "1") if on else ("OFF", "0")
+        if state.strip().upper() not in expected:
+            raise RuntimeError(f"DSP-3005 on {port}: sent '{cmd}' but OUTP? returned {state!r}")
+    return state
+
+
 def make_csv_writer(path: str):
     new_file = not os.path.exists(path) or os.path.getsize(path) == 0
     f = open(path, "a", newline="", encoding="utf-8")
